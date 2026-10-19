@@ -28,10 +28,6 @@ const campusSettingsSaving = ref(false)
 const campusSettingsMessage = ref('')
 const campusSettingsMessageTone = ref('success')
 let campusStatusTimer = null
-let campusCredentialsSaveTimer = null
-let campusCredentialsRevision = 0
-
-const CREDENTIALS_SAVE_DELAY_MS = 700
 
 async function loadCampusStatus() {
   try {
@@ -52,43 +48,54 @@ async function loadCampusStatus() {
 
 function markCampusCredentialsDirty() {
   campusCredentialsDirty.value = true
-  campusCredentialsRevision += 1
   campusCredentialsMessage.value = ''
-  if (campusCredentialsSaveTimer !== null) {
-    window.clearTimeout(campusCredentialsSaveTimer)
-  }
-  campusCredentialsSaveTimer = window.setTimeout(() => {
-    campusCredentialsSaveTimer = null
-    saveCampusCredentials()
-  }, CREDENTIALS_SAVE_DELAY_MS)
 }
 
 async function saveCampusCredentials() {
-  const revision = campusCredentialsRevision
+  const username = campusUsernameInput.value.trim()
+  if (!username || (!campusPasswordInput.value && !campusStatus.value?.password_configured)) {
+    campusCredentialsMessageTone.value = 'error'
+    campusCredentialsMessage.value = !username ? '请输入校园网账号' : '请输入校园网密码'
+    return
+  }
   campusCredentialsSaving.value = true
   campusCredentialsMessage.value = ''
   try {
     const nextStatus = await props.requestBackend('/api/plugins/colszunet/settings', {
       method: 'POST',
       body: JSON.stringify({
-        username: campusUsernameInput.value,
+        username,
         password: campusPasswordInput.value,
       }),
     })
     campusStatus.value = nextStatus
-    if (revision !== campusCredentialsRevision) {
-      return
-    }
+    campusUsernameInput.value = nextStatus.username
     campusCredentialsDirty.value = false
     campusPasswordInput.value = ''
     campusCredentialsMessageTone.value = 'success'
-    campusCredentialsMessage.value = nextStatus.credentials_configured
-      ? '账号密码已自动保存'
-      : '已保存，请填写完整账号密码后启动监控'
+    campusCredentialsMessage.value = '账号设置已经保存'
   } catch (error) {
-    if (revision !== campusCredentialsRevision) {
-      return
-    }
+    campusCredentialsMessageTone.value = 'error'
+    campusCredentialsMessage.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    campusCredentialsSaving.value = false
+  }
+}
+
+async function clearCampusCredentials() {
+  campusCredentialsSaving.value = true
+  campusCredentialsMessage.value = ''
+  try {
+    campusStatus.value = await props.requestBackend('/api/plugins/colszunet/settings', {
+      method: 'POST',
+      body: JSON.stringify({ clear_credentials: true }),
+    })
+    campusUsernameInput.value = ''
+    campusPasswordInput.value = ''
+    campusCredentialsDirty.value = false
+    campusCredentialsMessageTone.value = 'success'
+    campusCredentialsMessage.value = '账号信息已经清除'
+  } catch (error) {
     campusCredentialsMessageTone.value = 'error'
     campusCredentialsMessage.value = error instanceof Error ? error.message : String(error)
   } finally {
@@ -142,9 +149,6 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (campusStatusTimer !== null) {
     window.clearInterval(campusStatusTimer)
-  }
-  if (campusCredentialsSaveTimer !== null) {
-    window.clearTimeout(campusCredentialsSaveTimer)
   }
 })
 </script>
@@ -214,9 +218,9 @@ onBeforeUnmount(() => {
     <div v-if="campusStatus" class="campus-credentials-panel">
       <div class="campus-settings-copy">
         <strong>校园网账号密码</strong>
-        <span>停止输入约 700 毫秒后自动保存</span>
+        <span>填写完成后点击保存账号；密码留空会保留已经保存的密码。</span>
       </div>
-      <div class="campus-credentials-form">
+      <form class="campus-credentials-form" @submit.prevent="saveCampusCredentials">
         <label class="campus-credential-field">
           <span>账号</span>
           <input
@@ -224,6 +228,7 @@ onBeforeUnmount(() => {
             type="text"
             autocomplete="username"
             aria-label="校园网账号"
+            :disabled="campusCredentialsSaving"
             @input="markCampusCredentialsDirty"
           />
         </label>
@@ -235,9 +240,19 @@ onBeforeUnmount(() => {
             autocomplete="current-password"
             placeholder="留空保持当前密码"
             aria-label="校园网密码"
+            :disabled="campusCredentialsSaving"
             @input="markCampusCredentialsDirty"
           />
         </label>
+        <button type="submit" :disabled="campusCredentialsSaving">
+          {{ campusCredentialsSaving ? '保存中' : '保存账号' }}
+        </button>
+        <button
+          type="button"
+          class="secondary-button"
+          :disabled="campusCredentialsSaving || !campusStatus.credentials_configured"
+          @click="clearCampusCredentials"
+        >清除账号信息</button>
         <span
           v-if="campusCredentialsSaving || campusCredentialsMessage"
           class="campus-settings-message"
@@ -245,7 +260,7 @@ onBeforeUnmount(() => {
         >
           {{ campusCredentialsSaving ? '保存中' : campusCredentialsMessage }}
         </span>
-      </div>
+      </form>
     </div>
     <div v-if="campusStatus" class="campus-settings-panel">
       <div class="campus-settings-copy">

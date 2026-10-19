@@ -238,7 +238,8 @@
   font-size: 11px;
 }
 
-.campus-settings-form button {
+.campus-settings-form button,
+.campus-credentials-form button {
   padding: 8px 11px;
   border: 1px solid rgba(167, 139, 250, 0.3);
   border-radius: 8px;
@@ -248,14 +249,22 @@
   font-size: 11px;
 }
 
-.campus-settings-form button:hover:not(:disabled) {
+.campus-settings-form button:hover:not(:disabled),
+.campus-credentials-form button:hover:not(:disabled) {
   border-color: rgba(196, 181, 253, 0.62);
   background: rgba(109, 40, 217, 0.42);
 }
 
-.campus-settings-form button:disabled {
+.campus-settings-form button:disabled,
+.campus-credentials-form button:disabled {
   cursor: wait;
   opacity: 0.55;
+}
+
+.campus-credentials-form .secondary-button {
+  border-color: color-mix(in srgb, var(--border-color) 70%, transparent);
+  color: var(--secondary-text-color);
+  background: color-mix(in srgb, var(--card-color) 82%, transparent);
 }
 
 .campus-credentials-form {
