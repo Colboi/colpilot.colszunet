@@ -1,3 +1,4 @@
+import json
 import re
 import subprocess
 import sys
@@ -103,6 +104,8 @@ class ColszunetPlugin:
         self.config_path = config_store.path
         self._migrate_legacy_config()
         self.log_path = worker_root / 'colszunet.log'
+        self.runtime_state_path = worker_root / 'runtime-state.json'
+        self.trigger_path = worker_root / 'check-now.trigger'
         self.process: subprocess.Popen[bytes] | None = None
         self.lock = threading.Lock()
 
@@ -199,7 +202,6 @@ class ColszunetPlugin:
 
     def status(self, enabled: bool) -> CampusNetworkStatus:
         records = self._read_records()
-        current = self._current_status(records)
         with self.lock:
             config = self._read_config_locked()
             username = self._config_text(config, 'username')
@@ -207,6 +209,7 @@ class ColszunetPlugin:
             credentials_configured = self._credentials_configured(config)
             probe_interval_seconds = self._probe_interval_seconds_locked()
         listener = self._listener_status(enabled, credentials_configured)
+        current = self._current_status(records, enabled)
         now = datetime.now()
         history = [
             self._history_status('24h', now - timedelta(hours=24), records, now, 48),
@@ -222,6 +225,28 @@ class ColszunetPlugin:
             probe_interval_seconds=probe_interval_seconds,
             updated_at=now.strftime(LOG_TIMESTAMP_FORMAT),
         )
+
+    def perform_action(
+        self,
+        action: str,
+        payload: dict[str, object],
+        enabled: bool,
+    ) -> CampusNetworkStatus:
+        del payload
+        if action != 'check-now':
+            raise ValueError(f'unsupported action: {action}')
+        if not enabled:
+            raise ValueError('插件已停用，无法执行立即检查')
+        with self.lock:
+            config = self._read_config_locked()
+            if not self._credentials_configured(config):
+                raise ValueError('请先保存校园网账号和密码')
+            self._start_locked()
+            self.trigger_path.write_text(
+                datetime.now().strftime(LOG_TIMESTAMP_FORMAT) + '\n',
+                encoding='utf-8',
+            )
+        return self.status(enabled)
 
     def _start_locked(self) -> None:
         if self.process is not None:
@@ -358,7 +383,48 @@ class ColszunetPlugin:
             )
         return records
 
-    def _current_status(self, records: list[LogRecord]) -> CampusStatusItem:
+    def _read_live_phase(self, enabled: bool) -> dict[str, str] | None:
+        if not enabled or self.runtime_status()['status'] != 'running':
+            return None
+        if self.trigger_path.is_file():
+            return {
+                'phase': 'testing',
+                'detail': '已触发立即检查，正在测试外部网络连通性',
+                'updated_at': datetime.now().strftime(LOG_TIMESTAMP_FORMAT),
+            }
+        if not self.runtime_state_path.is_file():
+            return None
+        try:
+            age_seconds = datetime.now().timestamp() - self.runtime_state_path.stat().st_mtime
+            if age_seconds > 60:
+                return None
+            data = json.loads(self.runtime_state_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        phase = str(data.get('phase') or '').strip()
+        if phase not in {'testing', 'authenticating'}:
+            return None
+        return {
+            'phase': phase,
+            'detail': str(data.get('detail') or '').strip(),
+            'updated_at': str(data.get('updated_at') or '').strip(),
+        }
+
+    def _current_status(self, records: list[LogRecord], enabled: bool) -> CampusStatusItem:
+        live_phase = self._read_live_phase(enabled)
+        if live_phase is not None:
+            is_auth = live_phase['phase'] == 'authenticating'
+            return CampusStatusItem(
+                label='校园网目前状态',
+                status='正在认证' if is_auth else '正在测试',
+                detail=live_phase['detail']
+                or ('正在执行校园网门户认证' if is_auth else '正在测试外部网络连通性'),
+                tone='pending',
+                checked_at=live_phase['updated_at'] or None,
+            )
+
         connectivity_records = [
             record for record in records if self._is_connectivity_record(record)
         ]
@@ -371,7 +437,7 @@ class ColszunetPlugin:
             )
 
         latest = connectivity_records[-1]
-        if latest.message == '连通性测试成功':
+        if self._is_success_record(latest):
             return CampusStatusItem(
                 label='校园网目前状态',
                 status='在线',
@@ -442,7 +508,7 @@ class ColszunetPlugin:
             if record.timestamp >= since and self._is_connectivity_record(record)
         ]
         successful_checks = sum(
-            record.message == '连通性测试成功' for record in connectivity_records
+            self._is_success_record(record) for record in connectivity_records
         )
         failed_checks = len(connectivity_records) - successful_checks
         checks = len(connectivity_records)
@@ -498,7 +564,7 @@ class ColszunetPlugin:
                 or index == bucket_count - 1 and record.timestamp == bucket_end
             ]
             failed_records = [
-                record for record in bucket_records if record.message != '连通性测试成功'
+                record for record in bucket_records if not self._is_success_record(record)
             ]
             latest_at = (
                 bucket_records[-1].timestamp.strftime(LOG_TIMESTAMP_FORMAT)
@@ -541,8 +607,16 @@ class ColszunetPlugin:
         return points
 
     @staticmethod
-    def _is_connectivity_record(record: LogRecord) -> bool:
-        return record.message == '连通性测试成功' or record.message.startswith('连通性测试失败：')
+    def _is_success_record(record: LogRecord) -> bool:
+        return record.message in {
+            '连通性测试成功',
+            '连通性已经恢复，连续失败计数清零',
+            '登录后外部连通性确认成功',
+        }
+
+    @classmethod
+    def _is_connectivity_record(cls, record: LogRecord) -> bool:
+        return cls._is_success_record(record) or record.message.startswith('连通性测试失败：')
 
 
 def create_plugin(

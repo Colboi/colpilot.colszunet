@@ -27,6 +27,7 @@ const campusIntervalDirty = ref(false)
 const campusSettingsSaving = ref(false)
 const campusSettingsMessage = ref('')
 const campusSettingsMessageTone = ref('success')
+const campusCheckingNow = ref(false)
 let campusStatusTimer = null
 
 async function loadCampusStatus() {
@@ -134,6 +135,21 @@ async function saveCampusSettings() {
   }
 }
 
+async function triggerCheckNow() {
+  campusCheckingNow.value = true
+  campusStatusError.value = ''
+  try {
+    campusStatus.value = await props.requestBackend('/api/plugins/colszunet/actions/check-now', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    })
+  } catch (error) {
+    campusStatusError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    campusCheckingNow.value = false
+  }
+}
+
 watch(
   () => props.plugin.enabled,
   () => {
@@ -143,7 +159,7 @@ watch(
 
 onMounted(() => {
   loadCampusStatus()
-  campusStatusTimer = window.setInterval(loadCampusStatus, 5000)
+  campusStatusTimer = window.setInterval(loadCampusStatus, 1000)
 })
 
 onBeforeUnmount(() => {
@@ -170,7 +186,27 @@ onBeforeUnmount(() => {
           <strong>{{ campusStatus.current.status }}</strong>
         </div>
         <p>{{ campusStatus.current.detail }}</p>
-        <small>{{ campusStatus.current.checked_at ?? '等待首次检测' }}</small>
+        <div class="campus-status-footer">
+          <small>{{ campusStatus.current.checked_at ?? '等待首次检测' }}</small>
+          <button
+            type="button"
+            class="campus-check-button"
+            :disabled="
+              campusCheckingNow
+              || !props.plugin.enabled
+              || !campusStatus.credentials_configured
+              || campusStatus.current.status === '正在测试'
+              || campusStatus.current.status === '正在认证'
+            "
+            @click="triggerCheckNow"
+          >
+            {{
+              campusCheckingNow || campusStatus.current.status === '正在测试' || campusStatus.current.status === '正在认证'
+                ? '检查中'
+                : '立即检查'
+            }}
+          </button>
+        </div>
       </article>
 
       <article class="campus-status-card" :class="`tone-${campusStatus.listener.tone}`">

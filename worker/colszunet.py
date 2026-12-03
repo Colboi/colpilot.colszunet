@@ -10,11 +10,14 @@ import json
 import logging
 import os
 import platform
+import socket
 import ssl
 import sys
 import time
+import uuid
 from ctypes import wintypes
 from dataclasses import dataclass
+from datetime import datetime
 from ipaddress import IPv4Address
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -31,6 +34,66 @@ SINGLE_INSTANCE_EXIT_CODE = 3
 SINGLE_INSTANCE_MUTEX_NAME = "Local\\Colpilot.Colszunet.AutoLogin"
 LOG_MAX_BYTES = 2 * 1024 * 1024
 LOG_BACKUP_COUNT = 5
+RUNTIME_STATE_FILENAME = "runtime-state.json"
+CHECK_NOW_TRIGGER_FILENAME = "check-now.trigger"
+TRIGGER_POLL_INTERVAL_SECONDS = 0.2
+
+
+def _runtime_state_path() -> Path:
+    return Path(__file__).resolve().with_name(RUNTIME_STATE_FILENAME)
+
+
+def _check_now_trigger_path() -> Path:
+    return Path(__file__).resolve().with_name(CHECK_NOW_TRIGGER_FILENAME)
+
+
+def _write_runtime_state(phase: str, detail: str = "") -> None:
+    payload = {
+        "phase": phase,
+        "detail": detail,
+        "pid": os.getpid(),
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    try:
+        _runtime_state_path().write_text(
+            json.dumps(payload, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        return
+
+
+def _consume_check_now_trigger() -> bool:
+    trigger_path = _check_now_trigger_path()
+    if not trigger_path.is_file():
+        return False
+    try:
+        trigger_path.unlink()
+    except OSError:
+        return True
+    return True
+
+
+def _wait_for_next_probe(interval_seconds: float) -> bool:
+    deadline = time.monotonic() + max(0.0, interval_seconds)
+    while True:
+        if _consume_check_now_trigger():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(TRIGGER_POLL_INTERVAL_SECONDS, remaining))
+
+
+def _local_network_summary() -> str:
+    hostname = socket.gethostname()
+    try:
+        _, _, addresses = socket.gethostbyname_ex(hostname)
+    except OSError:
+        addresses = []
+    node = uuid.getnode()
+    mac = ":".join(f"{(node >> shift) & 0xFF:02x}" for shift in range(40, -1, -8))
+    return f"host={hostname} local_ips={','.join(addresses) or 'none'} local_mac={mac}"
 
 
 class ConfigurationError(ValueError):
@@ -714,6 +777,16 @@ class PortalClient:
                 login_params,
             )
             summary = summarise_response(login_response)
+            self.logger.info(
+                "门户登录响应摘要: error=%s error_msg=%s suc_msg=%s ecode=%s client_ip=%s online_ip=%s ploy_msg=%s",
+                summary.error,
+                summary.error_msg,
+                summary.suc_msg,
+                summary.ecode,
+                login_response.get("client_ip", ""),
+                login_response.get("online_ip", ""),
+                login_response.get("ploy_msg", ""),
+            )
             if summary.error != "ok":
                 self.logger.error(
                     "校园网登录接口返回失败: error=%s error_msg=%s ecode=%s code=%s message=%s",
@@ -794,8 +867,11 @@ class PortalClient:
                 online_ip = response.get("online_ip")
                 if isinstance(online_ip, str) and online_ip.strip() == ip:
                     self.logger.info(
-                        "校园网在线状态确认成功，认证地址为 %s",
+                        "校园网在线状态确认成功，认证地址为 %s (user_mac=%s add_time=%s keepalive_time=%s)",
                         ip,
+                        response.get("user_mac", ""),
+                        response.get("add_time", ""),
+                        response.get("keepalive_time", ""),
                     )
                     return True
                 self.logger.info(
@@ -811,6 +887,30 @@ class PortalClient:
                 time.sleep(self.settings.login_verify_interval_seconds)
         self.logger.error("校园网登录接口已返回成功，但在线状态没有确认成功")
         return False
+
+    def log_disconnect_diagnostics(self, trigger_reason: str) -> None:
+        self.logger.warning(
+            "断网诊断[本地网络]: reason=%s %s",
+            trigger_reason,
+            _local_network_summary(),
+        )
+        try:
+            response = self._request_jsonp("/cgi-bin/rad_user_info", {})
+        except PortalError as exc:
+            self.logger.warning("断网诊断[门户状态查询失败]: %s", exc)
+            return
+        summary = summarise_response(response)
+        self.logger.warning(
+            "断网诊断[门户在线信息]: error=%s error_msg=%s user_name=%s online_ip=%s user_mac=%s add_time=%s keepalive_time=%s sum_seconds=%s",
+            summary.error,
+            summary.error_msg,
+            response.get("user_name", ""),
+            response.get("online_ip", ""),
+            response.get("user_mac", ""),
+            response.get("add_time", ""),
+            response.get("keepalive_time", ""),
+            response.get("sum_seconds", ""),
+        )
 
     def _request_jsonp(
         self,
@@ -941,7 +1041,10 @@ def run_monitor(settings: Settings, logger: logging.Logger) -> None:
         _target_description(settings.portal_origin),
     )
 
+    manual_trigger = False
+    _write_runtime_state("idle")
     while True:
+        _write_runtime_state("testing", "正在测试外部网络连通性")
         result = checker.check()
         if result.success:
             if consecutive_failures:
@@ -949,6 +1052,7 @@ def run_monitor(settings: Settings, logger: logging.Logger) -> None:
             else:
                 logger.info("连通性测试成功")
             consecutive_failures = 0
+            _write_runtime_state("idle")
         else:
             consecutive_failures += 1
             logger.warning(
@@ -957,18 +1061,29 @@ def run_monitor(settings: Settings, logger: logging.Logger) -> None:
                 consecutive_failures,
                 settings.failure_threshold,
             )
+            if consecutive_failures == 1 or manual_trigger:
+                client.log_disconnect_diagnostics(
+                    "manual_check" if manual_trigger else "first_failure"
+                )
 
-            if consecutive_failures >= settings.failure_threshold:
+            should_login = manual_trigger or consecutive_failures >= settings.failure_threshold
+            if should_login:
                 elapsed = time.monotonic() - last_login_time
-                if elapsed < settings.login_retry_cooldown_seconds:
+                if not manual_trigger and elapsed < settings.login_retry_cooldown_seconds:
                     logger.warning(
                         "登录重试冷却时间尚未结束，剩余约 %.1f 秒",
                         settings.login_retry_cooldown_seconds - elapsed,
                     )
                 else:
                     last_login_time = time.monotonic()
-                    logger.warning("达到连续失败阈值，开始执行校园网登录")
+                    logger.warning(
+                        "手动触发检查发现离线，开始执行校园网登录"
+                        if manual_trigger
+                        else "达到连续失败阈值，开始执行校园网登录"
+                    )
+                    _write_runtime_state("authenticating", "正在执行校园网门户认证")
                     if client.login():
+                        _write_runtime_state("testing", "认证完成，正在验证外部网络连通性")
                         verification = checker.check()
                         if verification.success:
                             logger.info("登录后外部连通性确认成功")
@@ -980,8 +1095,11 @@ def run_monitor(settings: Settings, logger: logging.Logger) -> None:
                     else:
                         logger.error("校园网登录失败，将在后续检查中重新尝试")
                     consecutive_failures = 0
+            _write_runtime_state("idle")
 
-        time.sleep(settings.probe_interval_seconds)
+        manual_trigger = _wait_for_next_probe(settings.probe_interval_seconds)
+        if manual_trigger:
+            logger.info("收到手动立即检查请求，开始执行连通性测试")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1039,6 +1157,7 @@ def main(argv: list[str] | None = None) -> int:
         logger.exception("校园网自动登录监控出现未处理异常")
         raise
     finally:
+        _write_runtime_state("idle")
         guard.release()
         logging.shutdown()
     return 0

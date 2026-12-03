@@ -2,3 +2,6 @@ __pycache__/
 *.py[cod]
 config.ini
 worker/*.log
+worker/*.log.*
+worker/runtime-state.json
+worker/check-now.trigger
